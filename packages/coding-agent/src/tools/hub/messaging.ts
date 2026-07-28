@@ -14,7 +14,7 @@ import { type Component, Text } from "@oh-my-pi/pi-tui";
 import { formatAge, formatDuration } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import type { RenderResultOptions } from "../../extensibility/custom-tools/types";
-import { IrcBus, type IrcDeliveryReceipt, type IrcMessage } from "../../irc/bus";
+import type { IrcBus, IrcDeliveryReceipt, IrcMessage } from "../../irc/bus";
 import type { Theme } from "../../modes/theme/theme";
 import { type AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import { registerPersistedSubagents } from "../../registry/persisted-agents";
@@ -32,6 +32,21 @@ import {
 import { type CoordinationDetails, type HubRenderArgs, hubErrorResult } from "./types";
 
 export const DEFAULT_IRC_TIMEOUT_MS = 120_000;
+
+/**
+ * Peer-messaging dependencies. `registry` and `irc` come from one runtime scope,
+ * so routing and roster always describe the same ownership boundary.
+ */
+export interface PeerRoutingDeps {
+	registry: AgentRegistry;
+	irc: IrcBus;
+	senderId: string;
+}
+
+/** Routing plus the settings the timeout-bearing ops need. */
+export interface PeerMessagingDeps extends PeerRoutingDeps {
+	settings: Settings;
+}
 
 /**
  * Messaging availability: there must be someone to chat with. True for every
@@ -86,17 +101,14 @@ export function messageResult(senderId: string, waited: IrcMessage): AgentToolRe
  * List every addressable peer, restoring parked refs from disk when a resumed
  * session has no in-memory roster.
  */
-export async function executeList(
-	registry: AgentRegistry,
-	senderId: string,
-): Promise<AgentToolResult<CoordinationDetails>> {
+export async function executeList(deps: PeerRoutingDeps): Promise<AgentToolResult<CoordinationDetails>> {
+	const { registry, irc: bus, senderId } = deps;
 	let refs = registry.list();
 	if (!refs.some(ref => ref.id !== senderId && ref.status !== "aborted" && ref.kind !== "advisor")) {
 		await registerPersistedSubagents(registry, registry.get(senderId)?.sessionFile);
 		refs = registry.list();
 	}
 
-	const bus = IrcBus.global();
 	const peers = refs
 		.filter(ref => ref.id !== senderId && ref.status !== "aborted" && ref.kind !== "advisor")
 		.map(ref => ({
@@ -143,11 +155,11 @@ export interface HubSendParams {
 }
 
 export async function executeSend(
-	deps: { registry: AgentRegistry; senderId: string; settings: Settings },
+	deps: PeerMessagingDeps,
 	params: HubSendParams,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	const { registry, senderId, settings } = deps;
+	const { registry, irc: bus, senderId, settings } = deps;
 	const to = params.to?.trim();
 	const message = params.message?.trim();
 	if (!to) {
@@ -168,7 +180,6 @@ export async function executeSend(
 		});
 	}
 
-	const bus = IrcBus.global();
 	let waited: IrcMessage | null | undefined;
 	const timeoutMs = params.await ? resolveMessageTimeoutMs(settings, params.timeoutMs) : undefined;
 	const awaitAbort = params.await ? new AbortController() : undefined;
@@ -292,7 +303,7 @@ export async function executeSend(
 
 /** Pure message wait: no jobs in play, block on the bus with peer liveness. */
 export async function executeMessageWait(
-	deps: { registry: AgentRegistry; senderId: string; settings: Settings },
+	deps: PeerMessagingDeps,
 	params: { from?: string; timeoutMs?: number },
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<CoordinationDetails>> {
@@ -300,7 +311,7 @@ export async function executeMessageWait(
 	const from = params.from?.trim() || undefined;
 	const timeoutMs = resolveMessageTimeoutMs(settings, params.timeoutMs);
 	try {
-		const waited = await IrcBus.global().wait(senderId, { from }, timeoutMs, signal, {
+		const waited = await deps.irc.wait(senderId, { from }, timeoutMs, signal, {
 			liveness: { registry, senderId },
 		});
 		if (!waited) {
@@ -321,12 +332,9 @@ export async function executeMessageWait(
 	}
 }
 
-export function executeInbox(
-	registry: AgentRegistry,
-	senderId: string,
-	peek?: boolean,
-): AgentToolResult<CoordinationDetails> {
-	const busMessages = IrcBus.global().inbox(senderId, { peek });
+export function executeInbox(deps: PeerRoutingDeps, peek?: boolean): AgentToolResult<CoordinationDetails> {
+	const { registry, irc, senderId } = deps;
+	const busMessages = irc.inbox(senderId, { peek });
 	const session = registry.get(senderId)?.session;
 	const pendingMessages =
 		typeof session?.drainPendingIrcInboxMessages === "function" ? session.drainPendingIrcInboxMessages(senderId) : [];

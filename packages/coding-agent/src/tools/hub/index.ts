@@ -119,6 +119,7 @@ type HubParams = typeof hubSchema.infer;
 
 interface MessagingDeps {
 	registry: AgentRegistry;
+	irc: IrcBus;
 	senderId: string;
 	settings: ToolSession["settings"];
 }
@@ -240,7 +241,11 @@ export class HubTool implements AgentTool<typeof hubSchema, HubDetails> {
 		const registry = this.session.agentRegistry;
 		const senderId = this.session.getAgentId?.() ?? null;
 		if (!registry || !senderId) return null;
-		return { registry, senderId, settings: this.session.settings };
+		// Availability still keys on the registry, so sessions built without a
+		// scope keep working; routing prefers the scope's bus so a scoped session
+		// never crosses into the process-global one.
+		const irc = this.session.agentRuntimeScope?.irc ?? IrcBus.global();
+		return { registry, irc, senderId, settings: this.session.settings };
 	}
 
 	async execute(
@@ -254,7 +259,7 @@ export class HubTool implements AgentTool<typeof hubSchema, HubDetails> {
 			case "list": {
 				const messaging = this.#messaging();
 				if (!messaging) return hubErrorResult("Peer messaging is unavailable in this session.", { op: "list" });
-				return executeList(messaging.registry, messaging.senderId);
+				return executeList(messaging);
 			}
 			case "send": {
 				const toPeer = params.to?.trim();
@@ -272,7 +277,7 @@ export class HubTool implements AgentTool<typeof hubSchema, HubDetails> {
 			case "inbox": {
 				const messaging = this.#messaging();
 				if (!messaging) return hubErrorResult("Peer messaging is unavailable in this session.", { op: "inbox" });
-				return executeInbox(messaging.registry, messaging.senderId, params.peek);
+				return executeInbox(messaging, params.peek);
 			}
 			case "wait":
 				if (params.name?.trim()) return this.#launch(params, "wait", signal);
@@ -400,16 +405,13 @@ export class HubTool implements AgentTool<typeof hubSchema, HubDetails> {
 		let removeBusAbortListener: (() => void) | undefined;
 		const busLeg =
 			messaging && busAbort
-				? IrcBus.global()
-						.wait(messaging.senderId, { from }, 0, busAbort.signal)
-						.then(
-							message => ({ message, error: null as Error | null }),
-							error => ({
-								message: null,
-								error:
-									error === busCancelled ? null : error instanceof Error ? error : new Error(String(error)),
-							}),
-						)
+				? messaging.irc.wait(messaging.senderId, { from }, 0, busAbort.signal).then(
+						message => ({ message, error: null as Error | null }),
+						error => ({
+							message: null,
+							error: error === busCancelled ? null : error instanceof Error ? error : new Error(String(error)),
+						}),
+					)
 				: undefined;
 		if (busLeg) racePromises.push(busLeg);
 		if (busAbort && signal) {

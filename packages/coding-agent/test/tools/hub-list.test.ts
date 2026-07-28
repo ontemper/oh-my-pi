@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRuntimeScope } from "@oh-my-pi/pi-coding-agent/registry/agent-runtime-scope";
 import { executeList } from "@oh-my-pi/pi-coding-agent/tools/hub/messaging";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -22,7 +23,8 @@ describe("hub list", () => {
 			status: "running",
 		});
 
-		const result = await executeList(registry, MAIN_AGENT_ID);
+		const scope = AgentRuntimeScope.create(registry);
+		const result = await executeList({ registry, irc: scope.irc, senderId: MAIN_AGENT_ID });
 		if (!result.details) throw new Error("Expected coordination details");
 
 		expect(result.details.peers).toEqual([

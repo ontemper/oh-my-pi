@@ -1915,13 +1915,18 @@ export class SelectorController {
 			this.ctx.ui.requestRender();
 		};
 
+		const localAgentRuntime = this.ctx.collabGuest ? undefined : this.ctx.session?.agentRuntimeScope;
 		hub = new AgentHubOverlayComponent({
 			observers,
 			hubKeys,
 			expandKeys: this.ctx.keybindings.getKeys("app.tools.expand"),
 			onDone: done,
 			requestRender: () => this.ctx.ui.requestRender(),
-			registry: this.ctx.collabGuest?.agentRegistry,
+			// A collab guest mirrors the host's roster; a local session drives its own
+			// runtime scope so the overlay never reaches past it to the process globals.
+			registry: this.ctx.collabGuest?.agentRegistry ?? localAgentRuntime?.registry,
+			lifecycle: localAgentRuntime?.lifecycle,
+			irc: localAgentRuntime?.irc,
 			remote: this.ctx.collabGuest?.hubRemote,
 			ui: this.ctx.ui,
 			getTool: name => this.ctx.session.getToolByName(name),

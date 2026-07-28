@@ -23,8 +23,8 @@ import type { LocalProtocolOptions } from "../internal-urls";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
-import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRuntimeScope } from "../registry/agent-runtime-scope";
 import type { SessionEntry } from "../session/session-entries";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { getBundledAgent } from "../task/agents";
@@ -83,6 +83,8 @@ export interface VibeOwnerScope {
 }
 
 export interface VibeParentSession {
+	/** Ownership boundary the vibe workers join. Default: process-global CLI compatibility scope. */
+	agentRuntimeScope?: AgentRuntimeScope;
 	getAgentId?: () => string | null;
 	getSessionId?: () => string | null;
 	getSessionFile: () => string | null;
@@ -161,6 +163,7 @@ interface VibeRecord {
 	id: string;
 	cli: VibeCli;
 	ownerId: string;
+	runtimeScope: AgentRuntimeScope;
 	parentSessionId: string;
 	parentSessionFile: string | null;
 	childSessionFile?: string;
@@ -397,11 +400,18 @@ export class VibeSessionRegistry {
 	 * lets {@link aggregateVibeWorkerTokensPerSecond} be exercised against a
 	 * fake roster + AgentRegistry session without driving a real turn.
 	 */
-	registerRecordForTests(record: { id: string; cli?: VibeCli; ownerId: string; state?: VibeSessionState }): void {
+	registerRecordForTests(record: {
+		id: string;
+		cli?: VibeCli;
+		ownerId: string;
+		state?: VibeSessionState;
+		runtimeScope?: AgentRuntimeScope;
+	}): void {
 		this.#records.set(record.id, {
 			id: record.id,
 			cli: record.cli ?? "fast",
 			ownerId: record.ownerId,
+			runtimeScope: record.runtimeScope ?? AgentRuntimeScope.global(),
 			parentSessionId: "test-parent-session",
 			parentSessionFile: null,
 			agent: getBundledAgent("sonic")!,
@@ -608,7 +618,7 @@ export class VibeSessionRegistry {
 	}
 
 	#registeredAgent(record: VibeRecord): AgentRef | undefined {
-		const ref = AgentRegistry.global().get(record.id);
+		const ref = record.runtimeScope.registry.get(record.id);
 		if (ref?.kind !== "sub" || ref.parentId !== record.ownerId) return undefined;
 		if (record.childSessionFile && ref.sessionFile !== record.childSessionFile) return undefined;
 		return ref;
@@ -713,9 +723,10 @@ export class VibeSessionRegistry {
 		id: string,
 		ownerId: string,
 		childSessionFile: string,
+		runtimeScope: AgentRuntimeScope,
 		expected?: AgentRef | null,
 	): Promise<void> {
-		const registry = AgentRegistry.global();
+		const { registry, lifecycle } = runtimeScope;
 		const existing = registry.get(id);
 		if (expected !== undefined && existing !== undefined && existing !== expected) return;
 		if (
@@ -726,8 +737,8 @@ export class VibeSessionRegistry {
 		}
 		if (existing?.status === "aborted" && !existing.session) return;
 		if (existing && !registry.setStatus(id, "aborted", existing)) return;
-		if (existing && AgentLifecycleManager.global().has(id, existing)) {
-			await AgentLifecycleManager.global().release(id, existing);
+		if (existing && lifecycle.has(id, existing)) {
+			await lifecycle.release(id, existing);
 		} else if (existing?.session) {
 			await existing.session.dispose();
 		}
@@ -747,6 +758,7 @@ export class VibeSessionRegistry {
 
 	/** Reconcile resumable and terminal workers from the persisted parent journal. */
 	async rehydrate(session: VibeParentSession): Promise<number> {
+		const rehydrateScope = session.agentRuntimeScope ?? AgentRuntimeScope.global();
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
@@ -800,7 +812,7 @@ export class VibeSessionRegistry {
 			if (!spawn) continue;
 			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, { requireAgentMatch: false });
 			if (!childSessionFile) continue;
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile);
+			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, rehydrateScope);
 			this.#records.delete(scopeKey(scope, id));
 		}
 
@@ -812,7 +824,7 @@ export class VibeSessionRegistry {
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
-			const existing = AgentRegistry.global().get(spawn.id);
+			const existing = rehydrateScope.registry.get(spawn.id);
 			const existingIsResumable =
 				existing?.kind === "sub" &&
 				existing.parentId === scope.ownerId &&
@@ -821,7 +833,7 @@ export class VibeSessionRegistry {
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride } = this.#resolveWorker(session, spawn.cli);
 			if (!existing) {
-				AgentRegistry.global().register({
+				rehydrateScope.registry.register({
 					id: spawn.id,
 					displayName: spawn.id,
 					kind: "sub",
@@ -835,6 +847,7 @@ export class VibeSessionRegistry {
 				id: spawn.id,
 				cli: spawn.cli,
 				ownerId: scope.ownerId,
+				runtimeScope: rehydrateScope,
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
@@ -879,7 +892,9 @@ export class VibeSessionRegistry {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null));
 		}
 		const reservedIds = this.#persistedIds(session, scope);
-		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
+		for (const ref of (session.agentRuntimeScope ?? AgentRuntimeScope.global()).registry.list()) {
+			reservedIds.add(ref.id);
+		}
 		await session.agentOutputManager.reserve(reservedIds);
 		const requestedName = args.name?.replace(/[^A-Za-z0-9_-]+/g, "").slice(0, 48);
 		const id = await session.agentOutputManager.allocate(requestedName || generateTaskName());
@@ -893,6 +908,7 @@ export class VibeSessionRegistry {
 			id,
 			cli: args.cli,
 			ownerId: scope.ownerId,
+			runtimeScope: session.agentRuntimeScope ?? AgentRuntimeScope.global(),
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
 			childSessionFile,
@@ -959,7 +975,7 @@ export class VibeSessionRegistry {
 		const message = args.message.trim();
 		if (!message) throw new ToolError("Message must not be empty.");
 		const registered = this.#registeredAgent(record);
-		if (AgentRegistry.global().get(record.id) && !registered) {
+		if (record.runtimeScope.registry.get(record.id) && !registered) {
 			throw new ToolError(`Vibe session "${record.id}" no longer resolves to this parent session.`);
 		}
 
@@ -1089,7 +1105,7 @@ export class VibeSessionRegistry {
 		for (const { record, ref } of teardown) {
 			if (!ref) continue;
 			try {
-				await AgentLifecycleManager.global().release(record.id, ref);
+				await record.runtimeScope.lifecycle.release(record.id, ref);
 			} catch (error) {
 				logger.warn("vibe: failed to detach worker session", {
 					id: record.id,
@@ -1200,7 +1216,7 @@ export class VibeSessionRegistry {
 		record.lastActivity = "killed";
 		if (registered) {
 			try {
-				await AgentLifecycleManager.global().release(record.id, registered);
+				await record.runtimeScope.lifecycle.release(record.id, registered);
 			} catch (error) {
 				logger.warn("vibe: failed to release worker session", {
 					id: record.id,
@@ -1214,7 +1230,13 @@ export class VibeSessionRegistry {
 			try {
 				const persisted = await SessionManager.peekSessionInit(record.childSessionFile);
 				if (persisted?.init)
-					await this.#markTerminalRef(record.id, record.ownerId, record.childSessionFile, terminalRef);
+					await this.#markTerminalRef(
+						record.id,
+						record.ownerId,
+						record.childSessionFile,
+						record.runtimeScope,
+						terminalRef,
+					);
 			} catch {
 				// A turn killed before session initialization has no readable history to retain.
 			}
@@ -1266,6 +1288,7 @@ export class VibeSessionRegistry {
 		return {
 			cwd: session.cwd,
 			agent: record.agent,
+			agentRuntimeScope: record.runtimeScope,
 			task: message,
 			assignment: message,
 			description: `vibe ${record.cli} session`,
@@ -1364,6 +1387,7 @@ export class VibeSessionRegistry {
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,
+								agentRuntimeScope: record.runtimeScope,
 								message,
 								description: `vibe ${record.cli} session`,
 								signal,
@@ -1526,6 +1550,9 @@ export function aggregateVibeWorkerTokensPerSecond(ownerId: string): number | nu
 	if (ids.length === 0) return null;
 	let total = 0;
 	let any = false;
+	// Display-only TUI readout addressed by ownerId alone — no record or session
+	// in scope to resolve a runtime from, so it reads the compatibility registry.
+	// Embedded hosts do not render this.
 	const registry = AgentRegistry.global();
 	for (const id of ids) {
 		const workerSession = registry.get(id)?.session;
