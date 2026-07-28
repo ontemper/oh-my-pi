@@ -113,8 +113,8 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionState } from "./mnemopi/state";
 import mcpXdevGuidanceTemplate from "./prompts/system/mcp-xdev-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
-import { AgentLifecycleManager } from "./registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "./registry/agent-registry";
+import { type AgentRef, type AgentRegistry, MAIN_AGENT_ID } from "./registry/agent-registry";
+import { AgentRuntimeScope } from "./registry/agent-runtime-scope";
 import {
 	collectEnvSecrets,
 	deobfuscateSessionContext,
@@ -492,6 +492,15 @@ export interface CreateAgentSessionOptions {
 	agentDisplayName?: string;
 	/** Optional shared agent registry for IRC routing. Default: AgentRegistry.global(). */
 	agentRegistry?: AgentRegistry;
+	/**
+	 * Task-agent identity, park/revive lifecycle, and IRC routing as one coherent
+	 * ownership boundary. Takes precedence over {@link CreateAgentSessionOptions.agentRegistry};
+	 * a bare registry is wrapped in a scope that manages it. Hosts embedding several
+	 * top-level sessions in one process pass a fresh scope per session so subagent
+	 * identity and IRC rosters cannot collide across them.
+	 * Default: process-global CLI compatibility scope.
+	 */
+	agentRuntimeScope?: AgentRuntimeScope;
 	/**
 	 * Registry generation authorized for this creation. `null` requires the id
 	 * to be absent; an AgentRef allows a parked revival to reuse only that ref.
@@ -1588,7 +1597,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const scopedAsyncJobManager = asyncJobManager ?? (options.parentTaskPrefix ? AsyncJobManager.instance() : undefined);
 
-	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
+	// A bare `agentRegistry` is wrapped rather than used directly: the scope pairs
+	// it with a lifecycle and bus that manage exactly that registry, which is the
+	// coherent configuration a lone registry cannot express.
+	const agentRuntimeScope =
+		options.agentRuntimeScope ??
+		(options.agentRegistry ? AgentRuntimeScope.create(options.agentRegistry) : AgentRuntimeScope.global());
+	const { registry: agentRegistry, lifecycle: agentLifecycleManager } = agentRuntimeScope;
 	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
 	const resolvedAgentDisplayName =
 		options.agentDisplayName ?? ((options.taskDepth ?? 0) > 0 || options.parentTaskPrefix ? "sub" : "main");
@@ -1603,7 +1618,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const ref = registeredAgentRef;
 		if (!ref || agentRegistry.get(resolvedAgentId) !== ref) return;
 		if (ref.status === "parked") return;
-		if (AgentLifecycleManager.global().isParking(resolvedAgentId, ref)) return;
+		if (agentLifecycleManager.isParking(resolvedAgentId, ref)) return;
 		agentRegistry.unregister(resolvedAgentId, ref);
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
@@ -1673,11 +1688,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			getAgentId: () => resolvedAgentId,
 			getToolByName: name => session?.getToolByName(name),
 			agentRegistry,
-			// The global lifecycle releases through AgentRegistry.global(); wiring it
-			// onto a caller-supplied registry would report a cancel while releasing an
-			// unrelated global ref. With no lifecycle, hub cancel falls back to
-			// dispose + unregister on the session's own registry.
-			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+			// Always a matched pair: the scope's lifecycle manages the scope's registry,
+			// so `manages()` holds and the hub's park/revive gating stays enabled. The
+			// hazard the unscoped path had to avoid — a global lifecycle releasing an
+			// unrelated global ref while the bus reads a caller-supplied registry — is
+			// unconstructible here. For the default scope this is AgentLifecycleManager.global().
+			agentLifecycle: () => agentRuntimeScope.lifecycle,
+			agentRuntimeScope,
 			getSessionSpawns: () => options.spawns ?? "*",
 			getModelString: () => (hasExplicitModel && model ? formatModelString(model) : undefined),
 			getActiveModelString,
@@ -3137,6 +3154,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorConfigs: discoveredAdvisors.advisors,
 			agent,
+			agentRuntimeScope,
 			pruneToolDescriptions: inlineToolDescriptors,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
@@ -3272,7 +3290,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						await agentLifecycleManager.dispose();
 					}
 					await originalDispose();
 				} finally {

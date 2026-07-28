@@ -36,8 +36,9 @@ import type { MnemopiSessionState } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
-import { AgentLifecycleManager, type AgentReviver } from "../registry/agent-lifecycle";
-import { AgentRegistry } from "../registry/agent-registry";
+import type { AgentReviver } from "../registry/agent-lifecycle";
+import type { AgentRegistry } from "../registry/agent-registry";
+import { AgentRuntimeScope } from "../registry/agent-runtime-scope";
 import { type CreateAgentSessionOptions, createAgentSession, discoverAuthStorage } from "../sdk";
 import type { AgentSession, AgentSessionEvent, Prewalk } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
@@ -228,10 +229,8 @@ function installSubagentRetryFallbackChain(args: {
 	return role;
 }
 
-function renderIrcPeerRoster(selfId: string): string {
-	const peers = AgentRegistry.global()
-		.list()
-		.filter(ref => ref.id !== selfId && ref.status !== "aborted" && ref.kind !== "advisor");
+function renderIrcPeerRoster(selfId: string, registry: AgentRegistry): string {
+	const peers = registry.list().filter(ref => ref.id !== selfId && ref.status !== "aborted" && ref.kind !== "advisor");
 	if (peers.length === 0) return "- (no other agents)";
 	const lines = peers.map(
 		peer =>
@@ -348,6 +347,8 @@ export interface ExecutorOptions {
 	/** Include IRC only when the invocation policy permits collaboration. */
 	enableIrc?: boolean;
 	enableLsp?: boolean;
+	/** Task-agent identity, lifecycle, and IRC scope. Default: process-global CLI compatibility scope. */
+	agentRuntimeScope?: AgentRuntimeScope;
 	/**
 	 * Enable MCP capabilities for this child. `false` suppresses both inherited
 	 * MCP proxy tools and session MCP discovery; it never consults the
@@ -873,6 +874,8 @@ interface RunMonitorArgs {
 	softRequestBudgetNotice: boolean;
 	/** Wall-clock cap in ms; 0 disables the timer. */
 	maxRuntimeMs: number;
+	/** Receives this run's activity gists. Default: process-global CLI compatibility registry. */
+	agentRegistry?: AgentRegistry;
 }
 
 /**
@@ -956,6 +959,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		softRequestBudgetNotice,
 		maxRuntimeMs,
 	} = args;
+	const agentRegistry = args.agentRegistry ?? AgentRuntimeScope.global().registry;
 	const startTime = Date.now();
 
 	const progress: AgentProgress = {
@@ -1175,7 +1179,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		onProgress?.({ ...progress });
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activityGist) AgentRegistry.global().setActivity(id, activityGist);
+		if (activityGist) agentRegistry.setActivity(id, activityGist);
 		if (args.eventBus) {
 			args.eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
 				index,
@@ -2201,8 +2205,10 @@ export async function finalizeSubagentLifecycle(args: {
 	isolated: boolean;
 	agentIdleTtlMs: number;
 	reviveSession: AgentReviver | null;
+	/** Runtime scope that owns the subagent. Default: process-global CLI compatibility scope. */
+	agentRuntimeScope?: AgentRuntimeScope;
 }): Promise<void> {
-	const registry = AgentRegistry.global();
+	const { registry, lifecycle } = args.agentRuntimeScope ?? AgentRuntimeScope.global();
 	const ref = registry.get(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const disposeSession = async (): Promise<void> => {
@@ -2249,7 +2255,7 @@ export async function finalizeSubagentLifecycle(args: {
 		await disposeSession();
 		return;
 	}
-	AgentLifecycleManager.global().adopt(
+	lifecycle.adopt(
 		args.id,
 		{
 			idleTtlMs: args.agentIdleTtlMs,
@@ -2281,6 +2287,8 @@ export interface FollowUpTurnOptions {
 	artifactsDir?: string;
 	/** Wall-clock cap in ms for this turn; 0 disables. */
 	maxRuntimeMs?: number;
+	/** Runtime scope that owns the subagent. Default: process-global CLI compatibility scope. */
+	agentRuntimeScope?: AgentRuntimeScope;
 }
 
 /**
@@ -2291,21 +2299,24 @@ export interface FollowUpTurnOptions {
  * The session's full conversation history is retained (live session, or JSONL
  * replay through the lifecycle reviver), so the turn sees all prior context.
  * Unlike {@link runSubprocess}, the session is NOT torn down afterwards — it
- * stays adopted by the {@link AgentLifecycleManager} (idle → TTL park →
- * revive), and an aborted turn only aborts the in-flight turn.
+ * stays adopted by its runtime scope's lifecycle (idle → TTL park → revive),
+ * and an aborted turn only aborts the in-flight turn.
  */
 export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const { id, agent, message, signal } = options;
 	const index = options.index ?? 0;
 	const startTime = Date.now();
-	const session = await AgentLifecycleManager.global().ensureLive(id);
-	const ref = AgentRegistry.global().get(id);
+	const { registry: agentRegistry, lifecycle: agentLifecycleManager } =
+		options.agentRuntimeScope ?? AgentRuntimeScope.global();
+	const session = await agentLifecycleManager.ensureLive(id);
+	const ref = agentRegistry.get(id);
 	const sessionFile = ref?.sessionFile ?? undefined;
 
 	const monitor = createSubagentRunMonitor({
 		index,
 		id,
 		agent,
+		agentRegistry,
 		task: message,
 		description: options.description,
 		signal,
@@ -2374,6 +2385,8 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
  * Run a single agent in-process.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	const agentRuntimeScope = options.agentRuntimeScope ?? AgentRuntimeScope.global();
+	const { registry: agentRegistry } = agentRuntimeScope;
 	const {
 		cwd,
 		agent,
@@ -2497,6 +2510,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 		index,
 		id,
 		agent,
+		agentRegistry,
 		task,
 		assignment,
 		description: options.description,
@@ -2523,9 +2537,9 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 	const installRegistryStatusSync = (target: AgentSession): void => {
 		target.subscribe(event => {
 			if (event.type === "agent_start") {
-				AgentRegistry.global().setStatus(id, "running", target);
+				agentRegistry.setStatus(id, "running", target);
 			} else if (event.type === "agent_end") {
-				AgentRegistry.global().setStatus(id, "idle", target);
+				agentRegistry.setStatus(id, "idle", target);
 			}
 		});
 	};
@@ -2770,6 +2784,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				additionalDirectories: worktree !== undefined ? undefined : options.additionalDirectories,
 				authStorage,
 				modelRegistry,
+				agentRuntimeScope,
 				settings: subagentSettings,
 				model,
 				modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
@@ -2802,7 +2817,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 						worktree: worktree ?? "",
 						outputSchema: normalizedOutputSchema,
 						outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
-						ircPeers: ircEnabled ? renderIrcPeerRoster(id) : "",
+						ircPeers: ircEnabled ? renderIrcPeerRoster(id, agentRegistry) : "",
 						ircSelfId: ircEnabled ? id : "",
 					});
 					return defaultPrompt.length === 0
@@ -3040,6 +3055,7 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 				await finalizeSubagentLifecycle({
 					id,
 					session,
+					agentRuntimeScope,
 					aborted,
 					abortKind: monitor.abortKind(),
 					keepAlive: options.keepAlive !== false,

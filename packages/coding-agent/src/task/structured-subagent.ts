@@ -377,6 +377,9 @@ function buildExecutorOptions(
 	return {
 		cwd: session.cwd,
 		additionalDirectories: session.additionalDirectories,
+		// Subagents run inside the spawning session's ownership boundary, so the
+		// whole agent tree shares one registry/lifecycle/IRC scope.
+		agentRuntimeScope: session.agentRuntimeScope,
 		agent: policy.effectiveAgent,
 		task: renderSubagentPrompt(request.assignment),
 		assignment: request.assignment.trim(),
