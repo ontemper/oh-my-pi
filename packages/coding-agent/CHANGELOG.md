@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentRuntimeScope`: a cohesive ownership boundary bundling the agent registry, the idle→parked→revive lifecycle, and the IRC bus, so all three always describe the same registry. `createAgentSession`, `AgentSessionConfig`, `ToolSession`, `ExecutorOptions`, `FollowUpTurnOptions`, `finalizeSubagentLifecycle` and the persisted-subagent revive context accept an optional `agentRuntimeScope`, defaulting to the process-global singletons so CLI behavior is unchanged. Hosts embedding several top-level sessions in one process can now scope subagent identity, IRC roster, and park/revive lifecycle per session instead of sharing one process-global id namespace.
+
+### Changed
+
+- `ToolSession.agentLifecycle` is now wired on the custom-registry path instead of being suppressed. A caller-supplied `agentRegistry` is wrapped in a runtime scope that pairs it with a lifecycle managing exactly that registry, so `AgentLifecycleManager.manages()` holds and `hub` cancel keeps park/revive semantics rather than degrading to dispose + unregister. `agentRegistry` remains supported and unchanged for existing callers.
+
 ## [17.1.6] - 2026-07-27
 
 ### Added
