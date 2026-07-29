@@ -85,3 +85,8 @@ packages/coding-agent/bench/boot-baseline.json
 /bazel-testlogs
 /bazel-pi
 /.bazelrc.user
+
+# Bun incremental bundler cache. `bun build` drops a `.<hash>-<n>.bun-build`
+# next to the entrypoint; each one is a ~59 MiB snapshot of the module graph
+# and nothing reads them back on another machine.
+*.bun-build
