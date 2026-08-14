@@ -1,9 +1,12 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initTheme, theme } from "@oh-my-pi/pi-coding-agent/modes/theme/theme";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
+	BUILTIN_TOOLS,
+	ExternalDurableTodoTool,
 	markdownToPhases,
 	nextActionableTask,
 	phasesToMarkdown,
@@ -36,6 +39,62 @@ function createSession(initialPhases: TodoPhase[] = []): ToolSession {
 
 beforeAll(async () => {
 	await initTheme();
+});
+
+describe("ExternalDurableTodoTool", () => {
+	it("uses the host contract and result without mirroring OMP session state", async () => {
+		const durableTodoSchema = type({
+			todos: type({
+				id: "string",
+				status: '"pending" | "in_progress" | "completed" | "cancelled"',
+				priority: '"low" | "medium" | "high"',
+			}).array(),
+		});
+		const input = {
+			todos: [
+				{ id: "first", status: "in_progress", priority: "high" },
+				{ id: "second", status: "in_progress", priority: "low" },
+			],
+		};
+		let receivedInput: unknown;
+		const storedList = [{ ...input.todos[0] }, { ...input.todos[1] }];
+		const delegate = {
+			name: "todowrite",
+			label: "Write todos",
+			description: "Replace the caller's durable todo list.",
+			parameters: durableTodoSchema,
+			approval: "write",
+			strict: true,
+			async execute(_toolCallId, params) {
+				receivedInput = params;
+				return { content: [{ type: "text", text: JSON.stringify(storedList) }] };
+			},
+		} satisfies AgentTool<typeof durableTodoSchema>;
+		const initialPhases: TodoPhase[] = [
+			{ name: "OMP memory", tasks: [{ content: "must stay untouched", status: "pending" }] },
+		];
+		let mirroredWrites = 0;
+		const session: ToolSession = {
+			...createSession(initialPhases),
+			externalTodoTool: delegate,
+			setTodoPhases: () => {
+				mirroredWrites += 1;
+			},
+		};
+
+		const tool = await BUILTIN_TOOLS.todo(session);
+		if (!tool) throw new Error("Expected built-in todo tool");
+
+		expect(tool).toBeInstanceOf(ExternalDurableTodoTool);
+		expect(tool.name).toBe("todowrite");
+		expect(tool.parameters).toBe(durableTodoSchema);
+		expect(tool.concurrency).toBe("exclusive");
+		const result = await tool.execute("call-1", input);
+		expect(receivedInput).toEqual(input);
+		expect(result.content).toEqual([{ type: "text", text: JSON.stringify(storedList) }]);
+		expect(mirroredWrites).toBe(0);
+		expect(session.getTodoPhases?.()).toEqual(initialPhases);
+	});
 });
 
 describe("resolveTodoMarkdownPath", () => {

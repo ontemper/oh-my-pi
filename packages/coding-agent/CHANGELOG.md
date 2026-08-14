@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added an SDK-injectable durable backend for the built-in `todo` registry slot, allowing embedding hosts to supply their exact todo schema and persistence while OMP retains native tool selection, validation, scheduling, and dispatch.
 - Added `AgentRuntimeScope`: a cohesive ownership boundary bundling the agent registry, the idle→parked→revive lifecycle, and the IRC bus, so all three always describe the same registry. `createAgentSession`, `AgentSessionConfig`, `ToolSession`, `ExecutorOptions`, `FollowUpTurnOptions`, `finalizeSubagentLifecycle` and the persisted-subagent revive context accept an optional `agentRuntimeScope`, defaulting to the process-global singletons so CLI behavior is unchanged. Hosts embedding several top-level sessions in one process can now scope subagent identity, IRC roster, and park/revive lifecycle per session instead of sharing one process-global id namespace.
 
 ### Changed

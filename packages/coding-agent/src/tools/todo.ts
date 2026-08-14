@@ -1,5 +1,5 @@
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { ToolExample } from "@oh-my-pi/pi-ai";
+import type { Static, ToolExample, TSchema } from "@oh-my-pi/pi-ai";
 import type { Component } from "@oh-my-pi/pi-tui";
 import { Text } from "@oh-my-pi/pi-tui";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -760,6 +760,54 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 // =============================================================================
 // Tool Class
 // =============================================================================
+
+/**
+ * OMP-native todo lifecycle backed by a host-owned durable implementation.
+ *
+ * The built-in `todo` registry slot constructs this adapter, so tool selection,
+ * validation, scheduling, and dispatch remain inside OMP. The delegate owns the
+ * wire contract and persistence; OMP deliberately does not mirror its phased
+ * session todo state when this mode is active.
+ */
+export class ExternalDurableTodoTool<TParameters extends TSchema, TDetails>
+	implements AgentTool<TParameters, TDetails>
+{
+	readonly name: string;
+	readonly label: string;
+	readonly description: string;
+	readonly parameters: TParameters;
+	readonly approval: AgentTool<TParameters, TDetails>["approval"];
+	readonly examples: AgentTool<TParameters, TDetails>["examples"];
+	readonly strict: boolean | undefined;
+	readonly concurrency = "exclusive" as const;
+	readonly intent = "omit" as const;
+	readonly loadMode = "essential" as const;
+	readonly summary: string | undefined;
+
+	readonly #delegate: AgentTool<TParameters, TDetails>;
+
+	constructor(delegate: AgentTool<TParameters, TDetails>) {
+		this.#delegate = delegate;
+		this.name = delegate.name;
+		this.label = delegate.label;
+		this.description = delegate.description;
+		this.parameters = delegate.parameters;
+		this.approval = delegate.approval;
+		this.examples = delegate.examples;
+		this.strict = delegate.strict;
+		this.summary = delegate.summary;
+	}
+
+	execute(
+		toolCallId: string,
+		params: Static<TParameters>,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<TDetails, TParameters>> {
+		return this.#delegate.execute(toolCallId, params, signal, onUpdate, context);
+	}
+}
 
 export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 	readonly name = "todo";

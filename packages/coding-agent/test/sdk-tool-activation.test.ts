@@ -111,6 +111,41 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		removeSyncWithRetries(registryAuthDir);
 	});
 
+	it("mounts a host-owned durable todo contract through the built-in todo slot", async () => {
+		const tempDir = makeTempDir();
+		const durableTodoTool = {
+			name: "todowrite",
+			label: "Write todos",
+			description: "Replace the caller's durable todo list.",
+			parameters: type({ todos: "unknown[]" }),
+			strict: true,
+			async execute() {
+				return { content: [{ type: "text" as const, text: "[]" }] };
+			},
+		};
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir),
+			externalTodoTool: durableTodoTool,
+			toolNames: ["todo"],
+			restrictToolNames: true,
+		});
+
+		try {
+			expect(session.getActiveToolNames()).toEqual(["todowrite"]);
+			const context = await session.agent.buildSideRequestContext([]);
+			expect(context.tools?.map(tool => tool.name)).toEqual(["todowrite"]);
+			expect(context.tools?.[0]?.parameters).toEqual(
+				expect.objectContaining({
+					type: "object",
+					required: ["todos"],
+					properties: { todos: expect.objectContaining({ type: "array" }) },
+				}),
+			);
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("excludes defaultInactive extension tools from the initial active set unless explicitly requested", async () => {
 		const tempDir = makeTempDir();
 
