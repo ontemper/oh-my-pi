@@ -50,6 +50,28 @@ const sdkCustomTool = {
 	},
 } satisfies CustomTool;
 
+const durableTodoTool = {
+	name: "todowrite",
+	label: "Write todos",
+	description: "Replace the caller's durable todo list.",
+	parameters: type({ todos: "unknown[]" }),
+	strict: true,
+	async execute() {
+		return { content: [{ type: "text" as const, text: "[]" }] };
+	},
+};
+
+const durableTaskTool = {
+	name: "spawn_child",
+	label: "Spawn child",
+	description: "Delegate an assignment to a host-owned child session.",
+	parameters: type({ description: "string", prompt: "string", class: '"read_only" | "writing"' }),
+	strict: true,
+	async execute() {
+		return { content: [{ type: "text" as const, text: "child answered" }] };
+	},
+};
+
 describe("createAgentSession defaultInactive tool activation", () => {
 	const tempDirs: string[] = [];
 
@@ -113,16 +135,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 	it("mounts a host-owned durable todo contract through the built-in todo slot", async () => {
 		const tempDir = makeTempDir();
-		const durableTodoTool = {
-			name: "todowrite",
-			label: "Write todos",
-			description: "Replace the caller's durable todo list.",
-			parameters: type({ todos: "unknown[]" }),
-			strict: true,
-			async execute() {
-				return { content: [{ type: "text" as const, text: "[]" }] };
-			},
-		};
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
 			externalTodoTool: durableTodoTool,
@@ -141,6 +153,55 @@ describe("createAgentSession defaultInactive tool activation", () => {
 					properties: { todos: expect.objectContaining({ type: "array" }) },
 				}),
 			);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("mounts a host-owned subagent executor through the built-in task slot", async () => {
+		const tempDir = makeTempDir();
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir),
+			externalTaskTool: durableTaskTool,
+			toolNames: ["task"],
+			restrictToolNames: true,
+		});
+
+		try {
+			expect(session.getActiveToolNames()).toEqual(["spawn_child"]);
+			const context = await session.agent.buildSideRequestContext([]);
+			expect(context.tools?.map(tool => tool.name)).toEqual(["spawn_child"]);
+			// OMP's own task schema is agent-roster shaped (`agent`, `task`, `isolated`).
+			// Seeing the host's three inputs instead proves no TaskTool was built and no
+			// agent discovery walked the host filesystem to fill that roster.
+			expect(context.tools?.[0]?.parameters).toEqual(
+				expect.objectContaining({
+					type: "object",
+					required: ["description", "prompt", "class"],
+					properties: expect.objectContaining({
+						class: expect.objectContaining({ enum: ["read_only", "writing"] }),
+					}),
+				}),
+			);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("mounts host-owned todo and task contracts together without activating anything else", async () => {
+		const tempDir = makeTempDir();
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir),
+			externalTodoTool: durableTodoTool,
+			externalTaskTool: durableTaskTool,
+			toolNames: ["todo", "task"],
+			restrictToolNames: true,
+		});
+
+		try {
+			expect(session.getActiveToolNames().toSorted()).toEqual(["spawn_child", "todowrite"]);
+			const context = await session.agent.buildSideRequestContext([]);
+			expect(context.tools?.map(tool => tool.name).toSorted()).toEqual(["spawn_child", "todowrite"]);
 		} finally {
 			await session.dispose();
 		}

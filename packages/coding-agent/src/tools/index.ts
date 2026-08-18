@@ -60,6 +60,7 @@ import { MemoryRetainTool } from "./memory-retain";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
 import type { PlanProposalHandler } from "./resolve";
+import { ExternalDurableTaskTool } from "./task-external";
 import { ExternalDurableTodoTool, type TodoPhase, TodoTool } from "./todo";
 import { WriteTool } from "./write";
 import { isMountableUnderXdev, XdevRegistry } from "./xdev";
@@ -99,6 +100,7 @@ export * from "./read";
 export * from "./report-tool-issue";
 export * from "./resolve";
 export * from "./review";
+export * from "./task-external";
 export * from "./todo";
 export * from "./tts";
 export * from "./vibe";
@@ -155,6 +157,8 @@ export interface ToolSession {
 	hasUI: boolean;
 	/** Host-owned durable todo implementation mounted through OMP's built-in `todo` slot. */
 	externalTodoTool?: Tool;
+	/** Host-owned subagent executor mounted through OMP's built-in `task` slot. */
+	externalTaskTool?: Tool;
 	/**
 	 * Suppress the spawn specialization/coordination advisory appended to `task`
 	 * results. Set by internal/programmatic callers (e.g. the commit agent's
@@ -414,7 +418,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	computer: s => new ComputerTool(s),
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
-	task: s => TaskTool.create(s),
+	task: s => (s.externalTaskTool ? new ExternalDurableTaskTool(s.externalTaskTool) : TaskTool.create(s)),
 	hub: s => new HubTool(s),
 	todo: s => (s.externalTodoTool ? new ExternalDurableTodoTool(s.externalTodoTool) : new TodoTool(s)),
 	web_search: s => new WebSearchTool(s),
@@ -591,6 +595,9 @@ export async function createTools(session: ToolSession, toolNames?: string[]): P
 			);
 		}
 		if (name === "task") {
+			// A host-owned executor owns child sessions and their recursion depth, so
+			// OMP's own depth cap would be a second, silently different authority.
+			if (session.externalTaskTool !== undefined) return true;
 			return canSpawnAtDepth(session.settings.get("task.maxRecursionDepth") ?? 2, session.taskDepth ?? 0);
 		}
 		return true;

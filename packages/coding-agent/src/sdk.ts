@@ -397,6 +397,8 @@ export interface CreateAgentSessionOptions {
 	customTools?: (CustomTool | ToolDefinition)[];
 	/** Host-owned durable todo implementation mounted through OMP's built-in `todo` slot. */
 	externalTodoTool?: Tool;
+	/** Host-owned subagent executor mounted through OMP's built-in `task` slot. */
+	externalTaskTool?: Tool;
 	/** Inline extensions (merged with discovery). */
 	extensions?: ExtensionFactory[];
 	/** Additional extension paths to load (merged with discovery). */
@@ -1651,6 +1653,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			setActiveToolNames,
 			hasUI: options.hasUI ?? false,
 			externalTodoTool: options.externalTodoTool,
+			externalTaskTool: options.externalTaskTool,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -2792,9 +2795,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
 		const explicitlyRequestedToolNames = options.toolNames
-			? normalizeToolNames(options.toolNames).map(name =>
-					name === "todo" && options.externalTodoTool ? options.externalTodoTool.name : name,
-				)
+			? normalizeToolNames(options.toolNames).map(name => {
+					if (name === "todo" && options.externalTodoTool) return options.externalTodoTool.name;
+					if (name === "task" && options.externalTaskTool) return options.externalTaskTool.name;
+					return name;
+				})
 			: undefined;
 		// When `requireYieldTool` is set, the subagent's prompts and idle-reminders demand a
 		// `yield` call to terminate. The tool registry already includes `yield` (see
